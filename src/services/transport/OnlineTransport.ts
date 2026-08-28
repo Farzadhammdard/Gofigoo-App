@@ -28,26 +28,62 @@ export class OnlineTransport implements ICommunicationTransport {
     this.connectWebSocket();
   }
 
+  private safeSend(data: any): boolean {
+    try {
+      if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+        this.ws.send(typeof data === 'string' ? data : JSON.stringify(data));
+        return true;
+      }
+    } catch (e) {
+      console.warn('SafeSend failed:', e);
+    }
+    return false;
+  }
+
   private connectWebSocket(): void {
     if (typeof window === 'undefined') return;
+
+    // Clean up existing socket if any
+    if (this.ws) {
+      try {
+        this.ws.onopen = null;
+        this.ws.onmessage = null;
+        this.ws.onclose = null;
+        this.ws.onerror = null;
+        if (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING) {
+          this.ws.close();
+        }
+      } catch (e) {
+        // ignore close error
+      }
+      this.ws = null;
+    }
+
     this.status = 'connecting';
     this.emitEvent('status_change', { status: this.status });
 
     try {
       const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       const wsUrl = `${protocol}//${window.location.host}/ws`;
-      this.ws = new WebSocket(wsUrl);
+      const socket = new WebSocket(wsUrl);
+      this.ws = socket;
 
-      this.ws.onopen = () => {
+      socket.onopen = () => {
+        if (this.ws !== socket) return;
         this.status = 'connected';
         this.emitEvent('status_change', { status: this.status });
-        if (this.currentUserId) {
-          this.ws?.send(JSON.stringify({ type: 'AUTH', userId: this.currentUserId }));
+        if (this.currentUserId && socket.readyState === WebSocket.OPEN) {
+          try {
+            socket.send(JSON.stringify({ type: 'AUTH', userId: this.currentUserId }));
+          } catch (err) {
+            console.warn('Auth send error:', err);
+          }
         }
         this.startHeartbeat();
       };
 
-      this.ws.onmessage = (event) => {
+      socket.onmessage = (event) => {
+        if (this.ws !== socket) return;
         try {
           const data = JSON.parse(event.data);
           if (data.type === 'INCOMING_MESSAGE') {
@@ -62,14 +98,16 @@ export class OnlineTransport implements ICommunicationTransport {
         }
       };
 
-      this.ws.onclose = () => {
+      socket.onclose = () => {
+        if (this.ws !== socket) return;
         this.status = 'disconnected';
         this.emitEvent('status_change', { status: this.status });
         this.stopHeartbeat();
         this.scheduleReconnect();
       };
 
-      this.ws.onerror = (err) => {
+      socket.onerror = (err) => {
+        if (this.ws !== socket) return;
         this.status = 'error';
         this.emitEvent('status_change', { status: this.status, error: err });
       };
@@ -84,7 +122,7 @@ export class OnlineTransport implements ICommunicationTransport {
     this.stopHeartbeat();
     this.pingInterval = setInterval(() => {
       if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-        this.ws.send(JSON.stringify({ type: 'PING', timestamp: Date.now() }));
+        this.safeSend({ type: 'PING', timestamp: Date.now() });
       }
     }, 15000);
   }
@@ -109,12 +147,14 @@ export class OnlineTransport implements ICommunicationTransport {
   public async sendMessage(recipientId: string, message: Message): Promise<{ success: boolean; latencyMs?: number; error?: string }> {
     const startTime = Date.now();
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      this.ws.send(JSON.stringify({
+      const sent = this.safeSend({
         type: 'CHAT_MESSAGE',
         recipientId,
         message,
-      }));
-      return { success: true, latencyMs: Date.now() - startTime + this.latencyMs };
+      });
+      if (sent) {
+        return { success: true, latencyMs: Date.now() - startTime + this.latencyMs };
+      }
     }
     return { success: false, error: 'Online WebSocket not connected' };
   }

@@ -9,14 +9,20 @@ export class CallService {
   private currentSession: CallSession | null = null;
   private timer: any = null;
   private listeners: Set<CallEventCallback> = new Set();
+  private isEndingCall: boolean = false;
 
   public getCurrentSession(): CallSession | null {
     return this.currentSession;
   }
 
+  private generateCallId(): string {
+    return `call_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`;
+  }
+
   public startCall(peerId: string, peerName: string, peerAvatar: string, transportType: TransportType = 'nearby_p2p'): void {
+    this.isEndingCall = false;
     this.currentSession = {
-      id: `call_${Date.now()}`,
+      id: this.generateCallId(),
       peerId,
       peerName,
       peerAvatar,
@@ -45,8 +51,9 @@ export class CallService {
   }
 
   public receiveIncomingCall(peerId: string, peerName: string, peerAvatar: string, transportType: TransportType = 'nearby_p2p'): void {
+    this.isEndingCall = false;
     this.currentSession = {
-      id: `call_${Date.now()}`,
+      id: this.generateCallId(),
       peerId,
       peerName,
       peerAvatar,
@@ -73,7 +80,8 @@ export class CallService {
   }
 
   public endCall(reason: 'ended' | 'rejected' | 'missed' = 'ended'): void {
-    if (!this.currentSession) return;
+    if (!this.currentSession || this.isEndingCall) return;
+    this.isEndingCall = true;
 
     if (this.timer) {
       clearInterval(this.timer);
@@ -98,6 +106,7 @@ export class CallService {
 
     setTimeout(() => {
       this.currentSession = null;
+      this.isEndingCall = false;
       this.emitChange();
     }, 800);
   }

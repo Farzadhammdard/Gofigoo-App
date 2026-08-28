@@ -585,7 +585,24 @@ class LocalStorageService {
     this.init();
     try {
       const data = localStorage.getItem(STORAGE_KEYS.CALL_LOGS);
-      return data ? JSON.parse(data) : SEED_CALL_LOGS;
+      const rawList: CallLogItem[] = data ? JSON.parse(data) : SEED_CALL_LOGS;
+      
+      // Deduplicate and ensure 100% unique keys across items
+      const seenIds = new Set<string>();
+      const sanitized: CallLogItem[] = [];
+
+      for (let i = 0; i < rawList.length; i++) {
+        const item = rawList[i];
+        if (!item) continue;
+        let id = item.id;
+        if (!id || seenIds.has(id)) {
+          id = `call_${item.timestamp || Date.now()}_${i}_${Math.random().toString(36).substring(2, 6)}`;
+        }
+        seenIds.add(id);
+        sanitized.push({ ...item, id });
+      }
+
+      return sanitized;
     } catch {
       return SEED_CALL_LOGS;
     }
@@ -593,7 +610,12 @@ class LocalStorageService {
 
   public saveCallLog(call: CallLogItem): void {
     const list = this.getCallLogs();
-    list.unshift(call);
+    const existingIndex = list.findIndex((c) => c.id === call.id);
+    if (existingIndex >= 0) {
+      list[existingIndex] = call;
+    } else {
+      list.unshift(call);
+    }
     localStorage.setItem(STORAGE_KEYS.CALL_LOGS, JSON.stringify(list));
   }
 

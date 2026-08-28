@@ -15,7 +15,7 @@ const server = http.createServer(app);
 app.use(express.json({ limit: "50mb" }));
 app.use(express.urlencoded({ extended: true, limit: "50mb" }));
 
-// Server-side Gemini AI setup
+// Server-side Gemini AI setup with resilience and fallback
 let aiClient: GoogleGenAI | null = null;
 function getGeminiClient(): GoogleGenAI {
   if (!aiClient) {
@@ -31,9 +31,65 @@ function getGeminiClient(): GoogleGenAI {
   return aiClient;
 }
 
+// Resilient AI generation with retry and multi-model fallbacks (handles 503 / 429 gracefully)
+async function callGeminiWithResilience(prompt: string): Promise<string | null> {
+  if (!process.env.GEMINI_API_KEY) {
+    return null;
+  }
+
+  const ai = getGeminiClient();
+  const candidateModels = ["gemini-3.7-flash", "gemini-2.5-flash", "gemini-3.1-flash-lite"];
+
+  for (const model of candidateModels) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const response = await ai.models.generateContent({
+          model,
+          contents: prompt,
+        });
+        const text = response.text?.trim();
+        if (text) {
+          return text;
+        }
+      } catch (err: any) {
+        const isTransient =
+          err?.status === "UNAVAILABLE" ||
+          err?.code === 503 ||
+          err?.status === 503 ||
+          err?.message?.includes("503") ||
+          err?.message?.includes("high demand") ||
+          err?.message?.includes("RESOURCE_EXHAUSTED") ||
+          err?.code === 429;
+
+        console.warn(`[Goftegoo AI] Model ${model} attempt ${attempt + 1} encountered: ${err?.message || err}`);
+
+        if (isTransient && attempt === 0) {
+          // brief exponential backoff before retry
+          await new Promise((r) => setTimeout(r, 400));
+          continue;
+        }
+        // Break out of inner attempt loop to try next fallback model
+        break;
+      }
+    }
+  }
+
+  return null;
+}
+
 // WebSocket Server for Real-Time Online Transport
 const wss = new WebSocketServer({ server, path: "/ws" });
 const connectedClients = new Map<string, WebSocket>();
+
+function safeWsSend(ws: WebSocket | undefined, data: any): void {
+  if (ws && ws.readyState === WebSocket.OPEN) {
+    try {
+      ws.send(typeof data === "string" ? data : JSON.stringify(data));
+    } catch (err) {
+      console.warn("Server WS send error:", err);
+    }
+  }
+}
 
 wss.on("connection", (ws: WebSocket) => {
   let authenticatedUserId: string | null = null;
@@ -45,28 +101,26 @@ wss.on("connection", (ws: WebSocket) => {
         authenticatedUserId = data.userId;
         if (authenticatedUserId) {
           connectedClients.set(authenticatedUserId, ws);
-          ws.send(JSON.stringify({ type: "AUTH_ACK", status: "ok", userId: authenticatedUserId }));
+          safeWsSend(ws, { type: "AUTH_ACK", status: "ok", userId: authenticatedUserId });
         }
       } else if (data.type === "CHAT_MESSAGE") {
         const targetUserId = data.recipientId;
         if (targetUserId && connectedClients.has(targetUserId)) {
           const targetWs = connectedClients.get(targetUserId);
-          if (targetWs && targetWs.readyState === WebSocket.OPEN) {
-            targetWs.send(JSON.stringify({
-              type: "INCOMING_MESSAGE",
-              message: data.message,
-            }));
-          }
+          safeWsSend(targetWs, {
+            type: "INCOMING_MESSAGE",
+            message: data.message,
+          });
         }
         // Echo delivery confirmation back to sender
-        ws.send(JSON.stringify({
+        safeWsSend(ws, {
           type: "DELIVERY_RECEIPT",
           messageId: data.message?.id,
-          status: connectedClients.has(targetUserId) ? "delivered" : "sent",
+          status: targetUserId && connectedClients.has(targetUserId) ? "delivered" : "sent",
           timestamp: Date.now(),
-        }));
+        });
       } else if (data.type === "PING") {
-        ws.send(JSON.stringify({ type: "PONG", timestamp: Date.now() }));
+        safeWsSend(ws, { type: "PONG", timestamp: Date.now() });
       }
     } catch (err) {
       console.error("WS Message error:", err);
@@ -99,17 +153,6 @@ app.post("/api/ai/translate", async (req, res) => {
       return res.status(400).json({ error: "Text is required" });
     }
 
-    if (!process.env.GEMINI_API_KEY) {
-      // Graceful offline/mock fallback if key not configured
-      return res.json({
-        translatedText: `[ترجمه]: ${text}`,
-        sourceLang: "auto",
-        targetLang,
-        note: "Default translation service fallback",
-      });
-    }
-
-    const ai = getGeminiClient();
     const prompt = `You are the linguistic translator for Goftegoo (گفتگو), a premier Afghan communication app.
 Translate the following message accurately into ${targetLang}.
 Preserve Afghan cultural nuances, colloquial tone, and formatting. Output ONLY the translated text without commentary or prefixes.
@@ -117,36 +160,29 @@ Preserve Afghan cultural nuances, colloquial tone, and formatting. Output ONLY t
 Message to translate:
 """${text}"""`;
 
-    const response = await ai.models.generateContent({
-      model: "gemini-3.7-flash",
-      contents: prompt,
-    });
-
-    const translatedText = response.text?.trim() || text;
-    res.json({ translatedText, targetLang });
+    const generatedText = await callGeminiWithResilience(prompt);
+    const translatedText = generatedText || `[ترجمه]: ${text}`;
+    
+    res.json({ translatedText, targetLang, status: generatedText ? "ok" : "fallback" });
   } catch (error: any) {
-    console.error("AI Translation error:", error);
-    res.status(500).json({ error: error.message || "Translation failed" });
+    console.warn("AI Translation fallback caught:", error?.message || error);
+    res.json({
+      translatedText: `[ترجمه]: ${req.body?.text || ""}`,
+      targetLang: req.body?.targetLang || "Persian / Dari",
+      status: "fallback",
+    });
   }
 });
 
 // AI Message Rewrite / Tone / Summarizer Endpoint
 app.post("/api/ai/process", async (req, res) => {
+  const { action, text } = req.body;
   try {
-    const { action, text, context } = req.body;
     if (!text && action !== "summarize_thread") {
       return res.status(400).json({ error: "Text is required" });
     }
 
-    if (!process.env.GEMINI_API_KEY) {
-      return res.json({
-        result: action === "summarize" ? `خلاصه: ${text.slice(0, 100)}...` : text,
-      });
-    }
-
-    const ai = getGeminiClient();
     let prompt = "";
-
     if (action === "summarize") {
       prompt = `Summarize this chat message/thread concisely in Dari/Persian (or the original language):\n\n"${text}"`;
     } else if (action === "rewrite_professional") {
@@ -161,26 +197,35 @@ app.post("/api/ai/process", async (req, res) => {
       prompt = `Improve and polish this message:\n\n"${text}"`;
     }
 
-    const response = await ai.models.generateContent({
-      model: "gemini-3.7-flash",
-      contents: prompt,
-    });
+    const generated = await callGeminiWithResilience(prompt);
 
-    let result = response.text?.trim() || "";
     if (action === "smart_replies") {
-      try {
-        const cleaned = result.replace(/```json/g, "").replace(/```/g, "").trim();
-        const parsed = JSON.parse(cleaned);
-        return res.json({ suggestions: parsed });
-      } catch (e) {
-        return res.json({ suggestions: ["تشکر و درود", "در اولین فرصت پاسخ می‌دهم", "سلامت باشید"] });
+      if (generated) {
+        try {
+          const cleaned = generated.replace(/```json/g, "").replace(/```/g, "").trim();
+          const parsed = JSON.parse(cleaned);
+          if (Array.isArray(parsed) && parsed.length > 0) {
+            return res.json({ suggestions: parsed });
+          }
+        } catch (e) {
+          // fall through to smart Afghan defaults
+        }
       }
+      return res.json({
+        suggestions: ["تشکر بسیار و درود 🇦🇫", "حتماً، در خدمتم", "ان‌شاءالله هماهنگ می‌کنیم"],
+      });
     }
 
+    const result = generated || (action === "summarize" ? `خلاصه: ${text.slice(0, 100)}...` : text);
     res.json({ result });
   } catch (error: any) {
-    console.error("AI Process error:", error);
-    res.status(500).json({ error: error.message || "AI processing failed" });
+    console.warn("AI Process fallback caught:", error?.message || error);
+    if (action === "smart_replies") {
+      return res.json({
+        suggestions: ["تشکر فراوان", "حتماً در اولین فرصت", "سلامت و سرفراز باشید"],
+      });
+    }
+    res.json({ result: text || "" });
   }
 });
 

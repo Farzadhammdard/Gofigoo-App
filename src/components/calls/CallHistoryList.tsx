@@ -80,9 +80,9 @@ export const CallHistoryList: React.FC<CallHistoryListProps> = ({
         </div>
       ) : (
         <div className="space-y-2">
-          {callLogs.map((log) => (
+          {callLogs.map((log, index) => (
             <div
-              key={log.id}
+              key={`${log.id}_${index}`}
               className="flex items-center justify-between p-3.5 rounded-3xl bg-slate-900/40 border border-slate-800/80 hover:bg-slate-900/80 transition-all"
             >
               <div className="flex items-center gap-3">
