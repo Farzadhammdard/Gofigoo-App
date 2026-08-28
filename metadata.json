@@ -1,0 +1,6 @@
+{
+  "name": "Goftegoo",
+  "description": "A modern hybrid communication and social platform for Afghanistan featuring smart transport routing (Online WebSocket & Offline Nearby P2P), rich messaging, audio waveforms, AI translation, and social feed.",
+  "requestFramePermissions": ["camera", "microphone", "geolocation"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
